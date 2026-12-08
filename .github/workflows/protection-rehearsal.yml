@@ -1,0 +1,53 @@
+name: Rehearse environment approval
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  unprotected:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify absence of protected sentinels
+        env:
+          MIGRATE_SENTINEL: ${{ secrets.REHEARSAL_MIGRATE }}
+          DEPLOY_SENTINEL: ${{ secrets.REHEARSAL_DEPLOY }}
+        run: |
+          test -z "$MIGRATE_SENTINEL"
+          test -z "$DEPLOY_SENTINEL"
+          echo PROBE_UNPROTECTED_OK
+
+  migrate:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1'
+    needs: unprotected
+    environment: staging-migrate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify migration environment isolation
+        env:
+          MIGRATE_SENTINEL: ${{ secrets.REHEARSAL_MIGRATE }}
+          DEPLOY_SENTINEL: ${{ secrets.REHEARSAL_DEPLOY }}
+        run: |
+          test -n "$MIGRATE_SENTINEL"
+          test -z "$DEPLOY_SENTINEL"
+          echo PROBE_MIGRATION_OK
+
+  deploy:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1'
+    needs: migrate
+    environment: staging-deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify deployment environment isolation
+        env:
+          MIGRATE_SENTINEL: ${{ secrets.REHEARSAL_MIGRATE }}
+          DEPLOY_SENTINEL: ${{ secrets.REHEARSAL_DEPLOY }}
+        run: |
+          test -z "$MIGRATE_SENTINEL"
+          test -n "$DEPLOY_SENTINEL"
+          echo PROBE_DEPLOYMENT_OK

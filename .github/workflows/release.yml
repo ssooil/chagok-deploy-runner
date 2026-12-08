@@ -1,0 +1,100 @@
+name: Approved staging release
+run-name: Staging release request
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Private build run ID
+        required: true
+        type: string
+      artifact_id:
+        description: Private artifact ID
+        required: true
+        type: string
+      candidate_commitment:
+        description: Candidate commitment from the private build summary
+        required: true
+        type: string
+      free_capacity_confirmed:
+        description: Free plans and remaining capacity were confirmed
+        required: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: approved-staging-release
+  cancel-in-progress: false
+
+jobs:
+  request:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Display the validated public commitment
+        run: node src/cli.mjs request
+
+  migrate:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    needs: request
+    environment: staging-migrate
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Apply the approved migration
+        env:
+          RUNNER_APPROVED_SHA: ${{ vars.RUNNER_APPROVED_SHA }}
+          RUNNER_PROFILE_B64: ${{ secrets.RUNNER_PROFILE_B64 }}
+          ARTIFACT_READ_TOKEN: ${{ secrets.ARTIFACT_READ_TOKEN }}
+          CF_READ_TOKEN: ${{ secrets.CF_READ_TOKEN }}
+          CF_MIGRATE_TOKEN: ${{ secrets.CF_MIGRATE_TOKEN }}
+        run: node src/cli.mjs migrate
+
+  deploy:
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    needs: migrate
+    environment: staging-deploy
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Upload the approved Worker
+        env:
+          RUNNER_APPROVED_SHA: ${{ vars.RUNNER_APPROVED_SHA }}
+          RUNNER_PROFILE_B64: ${{ secrets.RUNNER_PROFILE_B64 }}
+          ARTIFACT_READ_TOKEN: ${{ secrets.ARTIFACT_READ_TOKEN }}
+          CF_READ_TOKEN: ${{ secrets.CF_READ_TOKEN }}
+          CF_DEPLOY_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
+        run: node src/cli.mjs deploy
