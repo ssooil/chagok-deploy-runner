@@ -4,7 +4,7 @@ This repository contains a generic GitHub Actions runner for reviewed staging re
 
 ## Workflow
 
-Use a locked default branch named runner-release. Pin RUNNER_APPROVED_SHA to the reviewed workflow revision and allow that branch in both GitHub Environments. Enable Required reviewers and disable administrator bypass in staging-migrate and staging-deploy. Keep credentials in their environment and keep all pull request and push triggers disabled here.
+Use a protected default branch named `runner-release`. Pin `RUNNER_APPROVED_SHA` to the reviewed workflow revision and restrict both Staging environments to that branch. In manual mode, enable required reviewers and disable administrator bypass for both environments. Keep credentials scoped to their environment. The workflow accepts manual dispatch by the repository owner and has a scheduled trigger that is idle until explicitly enabled.
 
 The dispatch form accepts a private build run ID, an artifact ID, a candidate commitment and a free-capacity attestation. Enter only those values. GitHub workflow metadata and the request job's validated commitment are visible in this public repository.
 
@@ -12,8 +12,16 @@ A candidate is an immutable ZIP with exactly manifest.json and staging-release.j
 
 Use repository-scoped Actions Read for private artifact downloads. Each role needs a scoped Cloudflare read token and only its own write token. Supply RUNNER_PROFILE_B64 separately in each environment. Do not commit private profile data or enable job debugging, artifact uploads, cache writes, or job summaries in this repository.
 
+## Automatic Staging releases
+
+The schedule checks the latest private Staging build every ten minutes. GitHub can delay scheduled runs. The private build must come from a repository-owner merge and upload a `staging-release-automatic` artifact after its checks pass. The runner checks that the release is current and eligible. It skips the active Worker SHA and digest and checks the Staging account's Cloudflare Free subscriptions, Worker requests and D1 row usage before any writes.
+
+To activate the schedule, set both environments' runner pin and the private build's runner pin to the reviewed `runner-release` SHA. Add `CF_USAGE_TOKEN` to the migration environment with Billing Read and Account Analytics Read on the isolated Staging account. Remove required reviewers from the two Staging environments and retain their existing deployment branch restriction. Once the private build is enabled, set the runner repository variable `RUNNER_AUTO_DEPLOY` to `true`.
+
+Set `RUNNER_AUTO_DEPLOY` to `false` before a manual rollback and wait for any active write to finish. Restore required reviewers in both environments to return to manual approval. The next scheduled run may resume deployment after a recorded migration for the exact same artifact. Inspect an interrupted migration with a pending claim before issuing a new release.
+
 ## Verification
 
 Run npm test for synthetic application-level tests. The protection rehearsal workflow tests GitHub's actual Environment boundaries using dummy environment secrets REHEARSAL_MIGRATE and REHEARSAL_DEPLOY. Run the rehearsal before configuring real credentials. Local tests cannot prove GitHub's deployed protection settings.
 
-Treat a failed or canceled write as ambiguous. Inspect the state privately before making another release decision. A failed claim stays reserved and a workflow rerun cannot reuse the approval.
+Treat a failed or canceled write as ambiguous. Inspect the state privately before making another release decision. A pending claim stays reserved and a GitHub workflow rerun is rejected.

@@ -1,4 +1,4 @@
-import { cloudflareClient, readPrivateCandidate } from './clients.mjs';
+import { cloudflareClient, latestPrivateBuild, readPrivateCandidate } from './clients.mjs';
 import { assertFresh, credentialsFor, guardContext, profileFrom, requestFrom, requireThat, verifyCandidate } from './security.mjs';
 import { applyMigrations } from './wrangler.mjs';
 
@@ -42,15 +42,17 @@ function matchedClaim(rows, claim, state) {
 
 export async function runRelease(role, env, {
   readCandidate = readPrivateCandidate,
+  latestBuild = latestPrivateBuild,
   createClient = cloudflareClient,
   migrate = applyMigrations,
   clock = Date.now,
 } = {}) {
   const context = guardContext(env);
+  const automatic = env.GITHUB_EVENT_NAME === 'schedule';
   const request = requestFrom(env);
   const { source, target, control } = profileFrom(env);
   const credentials = credentialsFor(role, env);
-  const bytes = await readCandidate(source, request, credentials.artifacts);
+  const bytes = await readCandidate(source, request, credentials.artifacts, { automatic });
   const { release, manifest, claim } = verifyCandidate(bytes, request, context, bytes.sourceSha, target.fingerprint, clock());
 
   const cloud = createClient(target);
@@ -61,11 +63,36 @@ export async function runRelease(role, env, {
     requireThat(rows.length === 1 && rows[0].database_id === target.database, 'STATE');
   };
 
+  async function requireLatest() {
+    if (!automatic) return;
+    const latest = await latestBuild(source, credentials.artifacts);
+    requireThat(String(latest?.id) === request.runId && latest.head_sha === release.sha &&
+      latest.status === 'completed' && latest.conclusion === 'success' && latest.run_attempt === 1 &&
+      latest.actor?.login?.toLowerCase() === source.repository.split('/')[0].toLowerCase(), 'SOURCE');
+  }
+
+  const priorCompleted = async () => {
+    const [digest, commitment, , sha] = claim;
+    const rows = await cloud.query(read,true,
+      'SELECT digest, commitment, run_id, sha, state FROM release_claims WHERE digest=? LIMIT 1', [digest]);
+    if (!rows.length) return null;
+    const row = rows[0];
+    const originalClaim = [digest,commitment,row.run_id,sha];
+    requireThat(typeof row.run_id === 'string' && /^[1-9][0-9]{0,15}$/.test(row.run_id) &&
+      matchedClaim(rows,originalClaim,'completed'), 'STATE');
+    return originalClaim;
+  };
+
   if (role === 'migrate') {
     const marker = await cloud.query(read, false, control.findIdentity);
     if (marker.length) await checkIdentity();
+    await requireLatest();
     assertFresh(manifest, clock());
     await cloud.query(write, true, control.createLedger);
+    if (automatic && await priorCompleted()) {
+      await checkIdentity();
+      return;
+    }
     assertFresh(manifest, clock());
     const reserved = await cloud.query(write, true, control.claim, claim);
     requireThat(matchedClaim(reserved, claim, 'running'), 'REUSE');
@@ -80,8 +107,11 @@ export async function runRelease(role, env, {
   }
 
   await checkIdentity();
-  const completed = await cloud.query(read, true, control.readClaim, claim);
-  requireThat(matchedClaim(completed, claim, 'completed'), 'STATE');
+  const approvedClaim = automatic ? await priorCompleted() : claim;
+  requireThat(approvedClaim, 'STATE');
+  const completed = await cloud.query(read, true, control.readClaim, approvedClaim);
+  requireThat(matchedClaim(completed, approvedClaim, 'completed'), 'STATE');
+  await requireLatest();
   assertFresh(manifest, clock());
   await cloud.upload(write, release, manifest.releaseSha256);
 }
