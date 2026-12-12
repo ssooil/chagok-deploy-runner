@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { cloudflareClient, extractArchive, readPrivateCandidate } from '../src/clients.mjs';
 import { runRelease } from '../src/runner.mjs';
 import { selectAutomaticRelease, verifyFreeStaging } from '../src/automatic.mjs';
-import { fingerprintForProfile, reviewCommitment, sha256 } from '../src/security.mjs';
+import { fingerprintForProfile, profileFrom, reviewCommitment, sha256 } from '../src/security.mjs';
 
 const fixture = 'SYNTHETIC_NONPUBLIC_CANARY_97f';
 const sha = 'd'.repeat(40);
@@ -81,6 +81,7 @@ function mockCloud(options = {}) {
     }),
     accessPolicies: async () => ({ result: [{ decision: 'allow', include: [{ email: { email: target.tester } }] }] }),
     ingress: async () => true,
+    privateMealPhotoBucket: async () => options.photoPrivate,
     async query(token, useLedger, command, args = []) {
       if (command.startsWith('SELECT digest, commitment, run_id, sha, state FROM release_claims')) {
         assert.equal(useLedger, true);
@@ -458,4 +459,75 @@ test('automatic capacity check requires a verified Free subscription and availab
   await call(free,1);
   await assert.rejects(call(paid,1),{message:'CAPACITY'});
   await assert.rejects(call(free,100000),{message:'CAPACITY'});
+});
+
+test('optional meal photo binding is fingerprinted and requires a private bucket', async () => {
+  const bucketName=profile.target.worker+'-meal-photos';
+  const configured=structuredClone(profile);
+  configured.target.mealPhotoBucket=bucketName;
+  configured.target.fingerprint=fingerprintForProfile(configured);
+  const bytes=candidate({targetFingerprint:configured.target.fingerprint});
+  const encoded=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+  const env=environment('migrate',bytes,{RUNNER_PROFILE_B64:encoded(configured)});
+  assert.equal(profileFrom(env).target.mealPhotoBucket,bucketName);
+  const other=structuredClone(configured);
+  other.target.mealPhotoBucket='another-target-meal-photos';
+  other.target.fingerprint=fingerprintForProfile(other);
+  assert.throws(()=>profileFrom({...env,RUNNER_PROFILE_B64:encoded(other)}),/PROFILE/);
+
+  const denied=mockCloud({photoPrivate:false});
+  await assert.rejects(runRelease('migrate',env,{
+    readCandidate:async()=>bytes,createClient:()=>denied.cloud,
+    migrate:async()=>assert.fail('migration started with a public bucket'), clock:()=>now,
+  }),/TARGET/);
+  assert.deepEqual(denied.operations,[]);
+
+  const paths=[];
+  const cloud=cloudflareClient(configured.target,async (url,options)=>{
+    const path=new URL(url).pathname;
+    paths.push(path);
+    let result={name:bucketName,storage_class:'Standard'};
+    if(path.endsWith('/managed'))result={enabled:false};
+    if(path.endsWith('/custom'))result={domains:[]};
+    if(options.method==='PUT'){
+      const metadata=JSON.parse(await options.body.get('metadata').text());
+      assert.deepEqual(metadata.bindings.filter(binding=>binding.type==='r2_bucket'),
+        [{type:'r2_bucket',name:'MEAL_PHOTOS',bucket_name:bucketName}]);
+    }
+    return Response.json({success:true,result});
+  });
+  assert.equal(await cloud.privateMealPhotoBucket(fixture),true);
+  assert.equal(paths.length,3);
+  assert.ok(paths.every(path=>path.startsWith('/client/v4/accounts/'+profile.target.account+'/r2/buckets/'+bucketName)));
+  await cloud.upload(fixture,release,'f'.repeat(64));
+});
+
+test('R2 capacity uses the active billing period and checks both request classes and storage', async () => {
+  const r2 = {state:'Paid',price:0,rate_plan:{id:'r2_paid'},
+    current_period_start:'2029-12-15T00:00:00Z',current_period_end:'2030-01-15T00:00:00Z'};
+  const rows=(actionType,requests)=>({dimensions:{actionType},sum:{requests}});
+  const usage=({operations=[],bytes=200,storageClass='Standard',subscription=r2,error=false}={})=>
+    verifyFreeStaging(profile.target,fixture+'-usage',{now,fetcher:async(_url,options)=>{
+      if(!options.body)return Response.json({success:true,result:[subscription],result_info:{total_count:1}});
+      const {query}=JSON.parse(options.body);
+      if(query.includes('r2OperationsAdaptiveGroups')){
+        assert.ok(query.includes('2029-12-15T00:00:00.000Z'));
+        if(error)return Response.json({errors:[{message:'not available'}]});
+        return Response.json({data:{viewer:{accounts:[{
+          r2OperationsAdaptiveGroups:operations,
+          r2StorageAdaptiveGroups:[{dimensions:{storageClass},max:{payloadSize:bytes,metadataSize:0}}],
+        }]}}});
+      }
+      return Response.json({data:{viewer:{accounts:[{
+        workersInvocationsAdaptive:[],d1AnalyticsAdaptiveGroups:[],
+      }]}}});
+    }});
+  await usage({operations:[rows('PutObject',10),rows('GetObject',2_000_000),rows('DeleteObject',12_000_000)]});
+  await assert.rejects(usage({operations:[rows('PutObject',1_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({operations:[rows('GetObject',10_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({operations:[rows('UnknownOperation',1_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({bytes:10_000_000_000}),/CAPACITY/);
+  await assert.rejects(usage({storageClass:'InfrequentAccess'}),/CAPACITY/);
+  await assert.rejects(usage({error:true}),/CAPACITY/);
+  await assert.rejects(usage({subscription:{...r2,current_period_end:'2029-12-31T00:00:00Z'}}),/CAPACITY/);
 });
