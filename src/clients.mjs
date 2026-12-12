@@ -179,7 +179,7 @@ export function cloudflareClient(target, fetcher = fetch) {
       const [bucket, managed, custom] = await Promise.all([
         api(path, token), api(path + '/domains/managed', token), api(path + '/domains/custom', token),
       ]);
-      return bucket.result?.name === target.mealPhotoBucket &&
+      return bucket.result?.name === target.mealPhotoBucket && bucket.result?.storage_class === 'Standard' &&
         managed.result?.enabled === false && Array.isArray(custom.result?.domains) && custom.result.domains.length === 0;
     },
     accessApp: async token => (await api(application, token)).result,

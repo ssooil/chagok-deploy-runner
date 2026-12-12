@@ -486,7 +486,7 @@ test('optional meal photo binding is fingerprinted and requires a private bucket
   const cloud=cloudflareClient(configured.target,async (url,options)=>{
     const path=new URL(url).pathname;
     paths.push(path);
-    let result={name:bucketName};
+    let result={name:bucketName,storage_class:'Standard'};
     if(path.endsWith('/managed'))result={enabled:false};
     if(path.endsWith('/custom'))result={domains:[]};
     if(options.method==='PUT'){
