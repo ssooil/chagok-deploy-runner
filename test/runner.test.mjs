@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { cloudflareClient, extractArchive, readPrivateCandidate } from '../src/clients.mjs';
 import { runRelease } from '../src/runner.mjs';
 import { selectAutomaticRelease, verifyFreeStaging } from '../src/automatic.mjs';
-import { fingerprintForProfile, reviewCommitment, sha256 } from '../src/security.mjs';
+import { fingerprintForProfile, profileFrom, reviewCommitment, sha256 } from '../src/security.mjs';
 
 const fixture = 'SYNTHETIC_NONPUBLIC_CANARY_97f';
 const sha = 'd'.repeat(40);
@@ -81,6 +81,7 @@ function mockCloud(options = {}) {
     }),
     accessPolicies: async () => ({ result: [{ decision: 'allow', include: [{ email: { email: target.tester } }] }] }),
     ingress: async () => true,
+    privateMealPhotoBucket: async () => options.photoPrivate,
     async query(token, useLedger, command, args = []) {
       if (command.startsWith('SELECT digest, commitment, run_id, sha, state FROM release_claims')) {
         assert.equal(useLedger, true);
@@ -458,4 +459,45 @@ test('automatic capacity check requires a verified Free subscription and availab
   await call(free,1);
   await assert.rejects(call(paid,1),{message:'CAPACITY'});
   await assert.rejects(call(free,100000),{message:'CAPACITY'});
+});
+
+test('optional meal photo binding is fingerprinted and requires a private bucket', async () => {
+  const bucketName=profile.target.worker+'-meal-photos';
+  const configured=structuredClone(profile);
+  configured.target.mealPhotoBucket=bucketName;
+  configured.target.fingerprint=fingerprintForProfile(configured);
+  const bytes=candidate({targetFingerprint:configured.target.fingerprint});
+  const encoded=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+  const env=environment('migrate',bytes,{RUNNER_PROFILE_B64:encoded(configured)});
+  assert.equal(profileFrom(env).target.mealPhotoBucket,bucketName);
+  const other=structuredClone(configured);
+  other.target.mealPhotoBucket='another-target-meal-photos';
+  other.target.fingerprint=fingerprintForProfile(other);
+  assert.throws(()=>profileFrom({...env,RUNNER_PROFILE_B64:encoded(other)}),/PROFILE/);
+
+  const denied=mockCloud({photoPrivate:false});
+  await assert.rejects(runRelease('migrate',env,{
+    readCandidate:async()=>bytes,createClient:()=>denied.cloud,
+    migrate:async()=>assert.fail('migration started with a public bucket'), clock:()=>now,
+  }),/TARGET/);
+  assert.deepEqual(denied.operations,[]);
+
+  const paths=[];
+  const cloud=cloudflareClient(configured.target,async (url,options)=>{
+    const path=new URL(url).pathname;
+    paths.push(path);
+    let result={name:bucketName};
+    if(path.endsWith('/managed'))result={enabled:false};
+    if(path.endsWith('/custom'))result={domains:[]};
+    if(options.method==='PUT'){
+      const metadata=JSON.parse(await options.body.get('metadata').text());
+      assert.deepEqual(metadata.bindings.filter(binding=>binding.type==='r2_bucket'),
+        [{type:'r2_bucket',name:'MEAL_PHOTOS',bucket_name:bucketName}]);
+    }
+    return Response.json({success:true,result});
+  });
+  assert.equal(await cloud.privateMealPhotoBucket(fixture),true);
+  assert.equal(paths.length,3);
+  assert.ok(paths.every(path=>path.startsWith('/client/v4/accounts/'+profile.target.account+'/r2/buckets/'+bucketName)));
+  await cloud.upload(fixture,release,'f'.repeat(64));
 });
