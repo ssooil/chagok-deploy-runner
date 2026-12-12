@@ -26,6 +26,7 @@ export const messages = Object.freeze({
   APPROVAL: 'The candidate did not match the reviewed commitment.',
   EXPIRED: 'The candidate is outside its approved time window.',
   RELEASE: 'The release bytes or structure did not pass validation.',
+  CAPACITY: 'Free Staging capacity could not be confirmed.',
   CLOUDFLARE: 'The Cloudflare operation did not confirm success.',
   TARGET: 'The staging environment did not pass its live target checks.',
   REUSE: 'The release or run was already claimed.',
@@ -55,7 +56,11 @@ export function readJson(bytes, code) {
 }
 
 export function guardContext(env) {
-  requireThat(env.GITHUB_ACTIONS === 'true' && env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+  const ownerDispatch = env.GITHUB_EVENT_NAME === 'workflow_dispatch' &&
+    Boolean(env.GITHUB_REPOSITORY_OWNER) && env.GITHUB_ACTOR === env.GITHUB_REPOSITORY_OWNER;
+  const allowedEvent = ownerDispatch ||
+    (env.GITHUB_EVENT_NAME === 'schedule' && env.RUNNER_AUTO_DEPLOY === 'true');
+  requireThat(env.GITHUB_ACTIONS === 'true' && allowedEvent &&
     env.GITHUB_REF === 'refs/heads/runner-release' && env.GITHUB_RUN_ATTEMPT === '1' &&
     env.RUNNER_DEBUG !== '1' && env.ACTIONS_STEP_DEBUG !== 'true' &&
     env.ACTIONS_RUNNER_DEBUG !== 'true' && env.GITHUB_REF_PROTECTED === 'true' &&

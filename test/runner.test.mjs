@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { cloudflareClient, extractArchive, readPrivateCandidate } from '../src/clients.mjs';
 import { runRelease } from '../src/runner.mjs';
+import { selectAutomaticRelease, verifyFreeStaging } from '../src/automatic.mjs';
 import { fingerprintForProfile, reviewCommitment, sha256 } from '../src/security.mjs';
 
 const fixture = 'SYNTHETIC_NONPUBLIC_CANARY_97f';
@@ -53,6 +54,7 @@ function candidate(override = {}, contents = release) {
 function environment(role, bytes, overrides = {}) {
   const env = {
     GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/runner-release',
+    GITHUB_ACTOR: 'example-owner', GITHUB_REPOSITORY_OWNER: 'example-owner',
     GITHUB_REF_PROTECTED: 'true', GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '9876',
     GITHUB_WORKFLOW_SHA: runnerSha, RUNNER_APPROVED_SHA: runnerSha, FREE_CAPACITY_CONFIRMED: 'true',
     SOURCE_RUN_ID: request.runId, ARTIFACT_ID: request.artifactId,
@@ -80,6 +82,11 @@ function mockCloud(options = {}) {
     accessPolicies: async () => ({ result: [{ decision: 'allow', include: [{ email: { email: target.tester } }] }] }),
     ingress: async () => true,
     async query(token, useLedger, command, args = []) {
+      if (command.startsWith('SELECT digest, commitment, run_id, sha, state FROM release_claims')) {
+        assert.equal(useLedger, true);
+        assert.equal(token, fixture + '-read');
+        return claims.has(args[0]) ? [claims.get(args[0])] : [];
+      }
       const mustUseLedger = ['createLedger', 'claim', 'complete', 'readClaim'].includes(command);
       assert.equal(useLedger, mustUseLedger);
       if (['findIdentity', 'readIdentity', 'readClaim'].includes(command)) assert.equal(token, fixture + '-read');
@@ -281,19 +288,23 @@ test('private run and archive provenance are checked before downloading, and bea
     };
   }
 
-  assert.deepEqual(await readPrivateCandidate(profile.source, request, fixture + '-actions', fetchFor()), artifact);
+  const read = (fetcher, automatic = false) =>
+    readPrivateCandidate(profile.source, request, fixture + '-actions', { fetcher, automatic });
+  assert.deepEqual(await read(fetchFor()), artifact);
+  await assert.rejects(read(fetchFor(), true), { message: 'SOURCE' });
   for (const overrides of [{ expired: true }, { workflow_run: { ...link, head_sha: 'a'.repeat(40) } }, { digest: null }]) {
-    await assert.rejects(readPrivateCandidate(profile.source, request, fixture + '-actions', fetchFor(overrides)), { message: 'SOURCE' });
+    await assert.rejects(read(fetchFor(overrides)), { message: 'SOURCE' });
   }
-  await assert.rejects(readPrivateCandidate(profile.source, request, fixture + '-actions', fetchFor({}, blob, archive, {
+  await assert.rejects(read(fetchFor({}, blob, archive, {
     workflow_id: 999,
   })), { message: 'SOURCE' });
-  await assert.rejects(readPrivateCandidate(profile.source, request, fixture + '-actions',
+  await assert.rejects(read(
     fetchFor({}, 'https://outside.example.test/' + fixture)), { message: 'DOWNLOAD' });
   assert.equal(attempts, 1);
-  await assert.rejects(readPrivateCandidate(profile.source, request, fixture + '-actions',
+  await assert.rejects(read(
     fetchFor({}, blob, Buffer.from(fixture))), { message: 'DOWNLOAD' });
   assert.equal(attempts, 2);
+  assert.deepEqual(await read(fetchFor({ name: 'staging-release-automatic' }), true), artifact);
 });
 
 test('Worker bytes are sent only as data and application binding excludes the ledger', async () => {
@@ -372,4 +383,79 @@ test('Wrangler subprocess output, failure diagnostics, credentials and temporary
   assert.equal(result.stdout, 'MIGRATION\n');
   assert.equal(readFileSync(join(directory, 'child-entered'), 'utf8'), 'role-isolated');
   assert.deepEqual(readdirSync(directory).sort(), ['child-entered', 'migration.mjs']);
+});
+
+const automaticEnv = (role, artifact, overrides = {}) => environment(role, artifact, {
+  GITHUB_EVENT_NAME:'schedule', RUNNER_AUTO_DEPLOY:'true', CF_USAGE_TOKEN:fixture+'-usage', ...overrides,
+});
+const latest = {
+  id:Number(request.runId), workflow_id:Number(profile.source.workflowId),
+  repository:{id:Number(profile.source.repositoryId)}, actor:{login:'example-owner'},
+  head_sha:sha, event:'push', head_branch:profile.source.branch, status:'completed', conclusion:'success',
+  run_attempt:1, created_at:'2030-01-01T11:00:00.000Z',
+};
+
+test('automatic selection skips unfinished, non-owner and deployed candidates', async () => {
+  const bytes = candidate();
+  let candidateReads = 0;
+  let capacityChecks = 0;
+  const fake = {
+    find:async()=>latest,
+    artifact:async()=>({id:Number(request.artifactId)}),
+    read:async()=>{candidateReads++;return bytes;},
+    cloud:()=>({activeRelease:async()=>({'workers/tag':'a'.repeat(40)})}),
+    checkUsage:async()=>{capacityChecks++;},
+    clock:()=>now,
+  };
+  await assert.rejects(selectAutomaticRelease(automaticEnv(null,bytes,{RUNNER_AUTO_DEPLOY:'false'}),fake),{message:'CONTEXT'});
+  assert.equal(await selectAutomaticRelease(automaticEnv(null,bytes),{
+    ...fake,find:async()=>({...latest,actor:{login:'different-user'}}),
+  }),null);
+  assert.equal(await selectAutomaticRelease(automaticEnv(null,bytes),{
+    ...fake,find:async()=>({...latest,status:'in_progress'}),
+  }),null);
+  assert.equal(candidateReads,0);
+  const approved = await selectAutomaticRelease(automaticEnv(null,bytes),fake);
+  assert.deepEqual(approved,{...request,commitment:reviewCommitment(request,bytes.manifestBytes)});
+  assert.equal(capacityChecks,1);
+  const active = {'workers/tag':sha,'workers/message':'SHA-256 '+sha256(bytes.releaseBytes)};
+  assert.equal(await selectAutomaticRelease(automaticEnv(null,bytes),{
+    ...fake,cloud:()=>({activeRelease:async()=>active}),
+  }),null);
+  assert.equal(capacityChecks,1);
+  await assert.rejects(selectAutomaticRelease(automaticEnv(null,bytes),{
+    ...fake,checkUsage:async()=>{throw Error('CAPACITY');}
+  }),{message:'CAPACITY'});
+});
+
+test('automatic deploy resumes only the exact completed migration and rechecks the latest build', async () => {
+  const bytes = candidate();
+  const {cloud,operations} = mockCloud();
+  let migrations = 0;
+  const dependencies = {...helpers(bytes,cloud,async()=>{migrations++;}),latestBuild:async()=>latest};
+  await runRelease('migrate',automaticEnv('migrate',bytes),dependencies);
+  await runRelease('migrate',automaticEnv('migrate',bytes,{GITHUB_RUN_ID:'9877'}),dependencies);
+  assert.equal(migrations,1);
+  await assert.rejects(runRelease('deploy',automaticEnv('deploy',bytes,{GITHUB_RUN_ID:'9877'}),{
+    ...dependencies,latestBuild:async()=>({...latest,id:999}),
+  }),{message:'SOURCE'});
+  assert.ok(!operations.includes('upload'));
+  await runRelease('deploy',automaticEnv('deploy',bytes,{GITHUB_RUN_ID:'9877'}),dependencies);
+  assert.equal(operations.filter(item=>item==='upload').length,1);
+});
+
+test('automatic capacity check requires a verified Free subscription and available quotas', async () => {
+  const paid = {state:'Paid',price:5,rate_plan:{id:'workers_paid'}};
+  const free = {state:'Provisioned',price:0,rate_plan:{id:'teams_free'}};
+  const call = (plan, requests) => verifyFreeStaging(profile.target,fixture+'-usage',{now,fetcher:async(url,options)=>{
+    assert.ok(url.startsWith('https://api.cloudflare.com/client/v4/'));
+    assert.equal(options.redirect,'error');
+    return Response.json(options.body ? {data:{viewer:{accounts:[{
+      workersInvocationsAdaptive:[{sum:{requests}}],
+      d1AnalyticsAdaptiveGroups:[{sum:{rowsRead:30,rowsWritten:7}}],
+    }]}}} : {success:true,result:[plan],result_info:{total_count:1}});
+  }});
+  await call(free,1);
+  await assert.rejects(call(paid,1),{message:'CAPACITY'});
+  await assert.rejects(call(free,100000),{message:'CAPACITY'});
 });

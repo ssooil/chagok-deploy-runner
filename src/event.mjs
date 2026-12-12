@@ -2,6 +2,14 @@ import { readFileSync } from 'node:fs';
 import { readJson, requestFrom, requireThat } from './security.mjs';
 
 export function releaseRequestEnv(env) {
+  if (env.GITHUB_EVENT_NAME === 'schedule') {
+    return {
+      SOURCE_RUN_ID: env.AUTO_SOURCE_RUN_ID,
+      ARTIFACT_ID: env.AUTO_ARTIFACT_ID,
+      CANDIDATE_COMMITMENT: env.AUTO_CANDIDATE_COMMITMENT,
+      FREE_CAPACITY_CONFIRMED: 'true',
+    };
+  }
   requireThat(typeof env.GITHUB_EVENT_PATH === 'string' && env.GITHUB_EVENT_PATH.startsWith('/'), 'REQUEST');
   const event = readJson(readFileSync(env.GITHUB_EVENT_PATH), 'REQUEST');
   const inputs = event?.inputs ?? {};

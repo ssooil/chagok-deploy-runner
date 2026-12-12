@@ -66,28 +66,52 @@ export function extractArchive(zip) {
   }
 }
 
-export async function readPrivateCandidate(source, request, token, fetcher = fetch) {
+function githubApi(source, token, fetcher) {
   const repo = 'https://api.github.com/repos/' + source.repository;
   const headers = {
     Authorization: 'Bearer ' + token,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
-  const api = async url => {
+  const api = async path => {
     try {
-      const response = await fetcher(url, { ...fetchOptions(), headers });
+      const response = await fetcher(repo + path, { ...fetchOptions(), headers });
       requireThat(response.ok, 'SOURCE');
       return readJson(await readBounded(response, jsonLimit, 'SOURCE'), 'SOURCE');
     } catch {
       throw new Stop('SOURCE');
     }
   };
+  return { repo, headers, api };
+}
 
+export async function latestPrivateBuild(source, token, fetcher = fetch) {
+  const { api } = githubApi(source, token, fetcher);
+  const query = new URLSearchParams({branch: source.branch, event: 'push', per_page: '1'});
+  const payload = await api('/actions/workflows/' + source.workflowId + '/runs?' + query);
+  requireThat(Array.isArray(payload.workflow_runs), 'SOURCE');
+  return payload.workflow_runs[0] ?? null;
+}
+
+const automaticArtifact = 'staging-release-automatic';
+const manualArtifact = 'staging-release';
+
+export async function artifactForBuild(source, runId, token, fetcher = fetch) {
+  const { api } = githubApi(source, token, fetcher);
+  const payload = await api('/actions/runs/' + runId + '/artifacts?name=' + automaticArtifact + '&per_page=2');
+  requireThat(Array.isArray(payload.artifacts), 'SOURCE');
+  const artifacts = payload.artifacts.filter(item => item.name === automaticArtifact && item.expired === false);
+  requireThat(artifacts.length <= 1, 'SOURCE');
+  return artifacts[0] ?? null;
+}
+
+export async function readPrivateCandidate(source, request, token, { automatic = false, fetcher = fetch } = {}) {
+  const { repo, headers, api } = githubApi(source, token, fetcher);
   const artifactUrl = repo + '/actions/artifacts/' + request.artifactId;
   const [repoInfo, run, artifact] = await Promise.all([
-    api(repo),
-    api(repo + '/actions/runs/' + request.runId),
-    api(artifactUrl),
+    api(''),
+    api('/actions/runs/' + request.runId),
+    api('/actions/artifacts/' + request.artifactId),
   ]);
   requireThat(repoInfo?.private === true && isApiId(repoInfo.id, source.repositoryId) &&
     isApiId(run?.id, request.runId) && isApiId(run.workflow_id, source.workflowId) &&
@@ -95,7 +119,8 @@ export async function readPrivateCandidate(source, request, token, fetcher = fet
     run.event === 'push' && run.head_branch === source.branch && run.status === 'completed' &&
     run.conclusion === 'success' && run.run_attempt === 1 && typeof run.head_sha === 'string' &&
     /^[a-f0-9]{40}$/.test(run.head_sha) && isApiId(artifact?.id, request.artifactId) &&
-    artifact.name === 'staging-release' && artifact.expired === false &&
+    (artifact.name === automaticArtifact || (!automatic && artifact.name === manualArtifact)) &&
+    artifact.expired === false &&
     isApiId(artifact.workflow_run?.id, request.runId) &&
     isApiId(artifact.workflow_run?.repository_id, source.repositoryId) &&
     isApiId(artifact.workflow_run?.head_repository_id, source.repositoryId) &&
@@ -151,6 +176,15 @@ export function cloudflareClient(target, fetcher = fetch) {
     database: async (token, ledger) => (await api(database(ledger ? target.ledger : target.database), token)).result,
     accessApp: async token => (await api(application, token)).result,
     accessPolicies: token => api(application + '/policies?per_page=50', token),
+    async activeRelease(token) {
+      const {result} = await api(worker + '/deployments', token);
+      const deployments = result?.deployments ?? result;
+      requireThat(Array.isArray(deployments) && deployments.length > 0, 'TARGET');
+      const versions = deployments[0].versions;
+      requireThat(Array.isArray(versions) && versions.length === 1 && versions[0].percentage === 100 &&
+        /^[a-f0-9-]{36}$/.test(versions[0].version_id ?? ''), 'TARGET');
+      return (await api(worker + '/versions/' + versions[0].version_id, token)).result?.annotations;
+    },
     async ingress() {
       try {
         const response = await fetcher(target.origin + '/', { ...fetchOptions(), redirect: 'manual' });

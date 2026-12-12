@@ -1,7 +1,9 @@
 name: Approved staging release
-run-name: Staging release request
+run-name: ${{ github.event_name == 'schedule' && 'Automatic Staging check' || 'Staging release request' }}
 
 on:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
     inputs:
       source_run_id:
@@ -24,12 +26,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: approved-staging-release
+  group: ${{ github.event_name == 'schedule' && vars.RUNNER_AUTO_DEPLOY != 'true' && 'automatic-staging-disabled' || 'approved-staging-release' }}
   cancel-in-progress: false
 
 jobs:
   request:
-    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && inputs.free_capacity_confirmed
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -47,8 +49,17 @@ jobs:
         run: node src/cli.mjs request
 
   migrate:
-    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    if: >-
+      always() && !cancelled() &&
+      github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && needs.request.result == 'success') ||
+      (github.event_name == 'schedule' && vars.RUNNER_AUTO_DEPLOY == 'true'))
     needs: request
+    outputs:
+      ready: ${{ steps.select.outputs.ready }}
+      source_run_id: ${{ steps.select.outputs.source_run_id }}
+      artifact_id: ${{ steps.select.outputs.artifact_id }}
+      candidate_commitment: ${{ steps.select.outputs.candidate_commitment }}
     environment: staging-migrate
     permissions:
       contents: read
@@ -63,18 +74,38 @@ jobs:
         with:
           node-version: '24.22.3'
           package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Apply the approved migration
+      - name: Find a new verified Staging release
+        id: select
+        if: github.event_name == 'schedule'
         env:
+          RUNNER_AUTO_DEPLOY: ${{ vars.RUNNER_AUTO_DEPLOY }}
+          RUNNER_APPROVED_SHA: ${{ vars.RUNNER_APPROVED_SHA }}
+          RUNNER_PROFILE_B64: ${{ secrets.RUNNER_PROFILE_B64 }}
+          ARTIFACT_READ_TOKEN: ${{ secrets.ARTIFACT_READ_TOKEN }}
+          CF_READ_TOKEN: ${{ secrets.CF_READ_TOKEN }}
+          CF_USAGE_TOKEN: ${{ secrets.CF_USAGE_TOKEN }}
+        run: node src/cli.mjs select-automatic
+      - if: github.event_name == 'workflow_dispatch' || steps.select.outputs.ready == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Apply the approved migration
+        if: github.event_name == 'workflow_dispatch' || steps.select.outputs.ready == 'true'
+        env:
+          RUNNER_AUTO_DEPLOY: ${{ vars.RUNNER_AUTO_DEPLOY }}
           RUNNER_APPROVED_SHA: ${{ vars.RUNNER_APPROVED_SHA }}
           RUNNER_PROFILE_B64: ${{ secrets.RUNNER_PROFILE_B64 }}
           ARTIFACT_READ_TOKEN: ${{ secrets.ARTIFACT_READ_TOKEN }}
           CF_READ_TOKEN: ${{ secrets.CF_READ_TOKEN }}
           CF_MIGRATE_TOKEN: ${{ secrets.CF_MIGRATE_TOKEN }}
+          AUTO_SOURCE_RUN_ID: ${{ steps.select.outputs.source_run_id }}
+          AUTO_ARTIFACT_ID: ${{ steps.select.outputs.artifact_id }}
+          AUTO_CANDIDATE_COMMITMENT: ${{ steps.select.outputs.candidate_commitment }}
         run: node src/cli.mjs migrate
 
   deploy:
-    if: github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' && inputs.free_capacity_confirmed
+    if: >-
+      github.ref == 'refs/heads/runner-release' && github.ref_protected && github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.free_capacity_confirmed) ||
+      (github.event_name == 'schedule' && vars.RUNNER_AUTO_DEPLOY == 'true' && needs.migrate.outputs.ready == 'true'))
     needs: migrate
     environment: staging-deploy
     permissions:
@@ -97,4 +128,8 @@ jobs:
           ARTIFACT_READ_TOKEN: ${{ secrets.ARTIFACT_READ_TOKEN }}
           CF_READ_TOKEN: ${{ secrets.CF_READ_TOKEN }}
           CF_DEPLOY_TOKEN: ${{ secrets.CF_DEPLOY_TOKEN }}
+          RUNNER_AUTO_DEPLOY: ${{ vars.RUNNER_AUTO_DEPLOY }}
+          AUTO_SOURCE_RUN_ID: ${{ needs.migrate.outputs.source_run_id }}
+          AUTO_ARTIFACT_ID: ${{ needs.migrate.outputs.artifact_id }}
+          AUTO_CANDIDATE_COMMITMENT: ${{ needs.migrate.outputs.candidate_commitment }}
         run: node src/cli.mjs deploy
