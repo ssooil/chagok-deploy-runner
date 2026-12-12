@@ -501,3 +501,33 @@ test('optional meal photo binding is fingerprinted and requires a private bucket
   assert.ok(paths.every(path=>path.startsWith('/client/v4/accounts/'+profile.target.account+'/r2/buckets/'+bucketName)));
   await cloud.upload(fixture,release,'f'.repeat(64));
 });
+
+test('R2 capacity uses the active billing period and checks both request classes and storage', async () => {
+  const r2 = {state:'Paid',price:0,rate_plan:{id:'r2_paid'},
+    current_period_start:'2029-12-15T00:00:00Z',current_period_end:'2030-01-15T00:00:00Z'};
+  const rows=(actionType,requests)=>({dimensions:{actionType},sum:{requests}});
+  const usage=({operations=[],bytes=200,storageClass='Standard',subscription=r2,error=false}={})=>
+    verifyFreeStaging(profile.target,fixture+'-usage',{now,fetcher:async(_url,options)=>{
+      if(!options.body)return Response.json({success:true,result:[subscription],result_info:{total_count:1}});
+      const {query}=JSON.parse(options.body);
+      if(query.includes('r2OperationsAdaptiveGroups')){
+        assert.ok(query.includes('2029-12-15T00:00:00.000Z'));
+        if(error)return Response.json({errors:[{message:'not available'}]});
+        return Response.json({data:{viewer:{accounts:[{
+          r2OperationsAdaptiveGroups:operations,
+          r2StorageAdaptiveGroups:[{dimensions:{storageClass},max:{payloadSize:bytes,metadataSize:0}}],
+        }]}}});
+      }
+      return Response.json({data:{viewer:{accounts:[{
+        workersInvocationsAdaptive:[],d1AnalyticsAdaptiveGroups:[],
+      }]}}});
+    }});
+  await usage({operations:[rows('PutObject',10),rows('GetObject',2_000_000),rows('DeleteObject',12_000_000)]});
+  await assert.rejects(usage({operations:[rows('PutObject',1_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({operations:[rows('GetObject',10_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({operations:[rows('UnknownOperation',1_000_000)]}),/CAPACITY/);
+  await assert.rejects(usage({bytes:10_000_000_000}),/CAPACITY/);
+  await assert.rejects(usage({storageClass:'InfrequentAccess'}),/CAPACITY/);
+  await assert.rejects(usage({error:true}),/CAPACITY/);
+  await assert.rejects(usage({subscription:{...r2,current_period_end:'2029-12-31T00:00:00Z'}}),/CAPACITY/);
+});

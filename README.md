@@ -24,7 +24,7 @@ Set `RUNNER_AUTO_DEPLOY` to `false` before a manual rollback and wait for any ac
 
 A Staging profile can include `target.mealPhotoBucket` with the name `<worker>-meal-photos`. The name becomes part of the reviewed fingerprint. The runner checks the bucket in the approved account, verifies that the managed public domain is disabled, and requires an empty custom domain list before writes. The existing read token needs permission for those R2 metadata endpoints. The Worker upload binds the bucket as `MEAL_PHOTOS`.
 
-The current scheduled capacity check accepts only the existing Free subscriptions. Before an account with R2 activated is used for scheduled deploys, verify its subscription and usage data. Use the owner-reviewed manual release path for the first check and confirm capacity separately.
+The scheduled capacity check accepts the zero-base-price R2 subscription and checks account-wide Standard storage and both request classes for the current billing period. It stops if the plans or usage cannot be verified, or if another storage class has stored data.
 
 ## Verification
 
