@@ -4,9 +4,10 @@ import { applyMigrations } from './wrangler.mjs';
 
 async function verifyLiveTarget(cloud, target, credentials) {
   const { read, write } = credentials;
-  const [reader, writer, subdomain, appDb, ledgerDb, app, policies, ingress] = await Promise.all([
+  const [reader, writer, subdomain, appDb, ledgerDb, app, policies, ingress, photoBucket] = await Promise.all([
     cloud.verifyToken(read), cloud.verifyToken(write), cloud.subdomain(read), cloud.database(read, false),
     cloud.database(read, true), cloud.accessApp(read), cloud.accessPolicies(read), cloud.ingress(),
+    target.mealPhotoBucket ? cloud.privateMealPhotoBucket(read) : true,
   ]);
   requireThat(reader?.status === 'active' && writer?.status === 'active' &&
     typeof reader.id === 'string' && reader.id && typeof writer.id === 'string' && writer.id &&
@@ -19,7 +20,7 @@ async function verifyLiveTarget(cloud, target, credentials) {
   const inclusion = policy?.include?.[0];
   requireThat(subdomain?.enabled === true && subdomain.previews_enabled === false &&
     appDb?.uuid === target.database && appDb.name === target.databaseName &&
-    ledgerDb?.uuid === target.ledger && ledgerDb.name === target.ledgerName && ingress === true &&
+    ledgerDb?.uuid === target.ledger && ledgerDb.name === target.ledgerName && ingress === true && photoBucket === true &&
     app?.id === target.app && app.type === 'self_hosted' && app.aud === target.audience &&
     Array.isArray(destinations) && domains.length + destinations.length > 0 &&
     domains.every(domain => domain === hostname) &&

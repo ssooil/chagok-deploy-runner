@@ -16,6 +16,56 @@ export function eligibleBuild(run, source, now) {
     created <= now && now - created < 12 * 3600_000;
 }
 
+const storageOperations = new Set([
+  'ListBuckets', 'PutBucket', 'ListObjects', 'PutObject', 'CopyObject', 'CompleteMultipartUpload',
+  'CreateMultipartUpload', 'LifecycleStorageTierTransition', 'ListMultipartUploads', 'UploadPart',
+  'UploadPartCopy', 'ListParts', 'PutBucketEncryption', 'PutBucketCors', 'PutBucketLifecycleConfiguration',
+]);
+const readOperations = new Set([
+  'HeadBucket', 'HeadObject', 'GetObject', 'UsageSummary', 'GetBucketEncryption',
+  'GetBucketLocation', 'GetBucketCors', 'GetBucketLifecycleConfiguration',
+]);
+const freeOperations = new Set(['DeleteObject', 'DeleteBucket', 'AbortMultipartUpload']);
+const nonnegative = value => Number.isFinite(value) && value >= 0;
+
+function accountMetrics(payload) {
+  const accounts = payload.data?.viewer?.accounts;
+  requireThat(!payload.errors?.length && Array.isArray(accounts) && accounts.length === 1, 'CAPACITY');
+  return accounts[0];
+}
+
+async function verifyR2Capacity(subscription, now, getMetrics) {
+  const start = Date.parse(subscription.current_period_start);
+  const end = Date.parse(subscription.current_period_end);
+  requireThat(start < now && now < end && end - start <= 31 * 86400_000, 'CAPACITY');
+  const range = `datetime_geq:"${new Date(start).toISOString()}",datetime_leq:"${new Date(now).toISOString()}"`;
+  const limit = 1000;
+  const account = await getMetrics(`
+    r2OperationsAdaptiveGroups(limit:${limit},filter:{${range}}) { sum { requests } dimensions { actionType } }
+    r2StorageAdaptiveGroups(limit:${limit},filter:{${range}}) { max { payloadSize metadataSize } dimensions { storageClass bucketName } }
+  `);
+  const {r2OperationsAdaptiveGroups: operations,r2StorageAdaptiveGroups: storage} = account;
+  requireThat([operations, storage].every(rows=>Array.isArray(rows) && rows.length < limit), 'CAPACITY');
+  let classA = 0, classB = 0, peakBytes = 0;
+  for (const row of operations) {
+    const action = row.dimensions?.actionType, requests = row.sum?.requests;
+    requireThat(typeof action === 'string' && action.length > 0 && nonnegative(requests), 'CAPACITY');
+    if (freeOperations.has(action)) continue;
+    // Unknown operations conservatively count toward both free limits.
+    if (!readOperations.has(action)) classA += requests;
+    if (!storageOperations.has(action)) classB += requests;
+  }
+  for (const row of storage) {
+    const {payloadSize, metadataSize} = row.max ?? {};
+    requireThat(nonnegative(payloadSize) && nonnegative(metadataSize), 'CAPACITY');
+    if (payloadSize + metadataSize === 0) continue;
+    requireThat(/^standard$/i.test(row.dimensions?.storageClass ?? ''), 'CAPACITY');
+    // Combined bucket peaks bound the account's billed mean of daily peaks.
+    peakBytes += payloadSize + metadataSize;
+  }
+  requireThat(classA < 1_000_000 && classB < 10_000_000 && peakBytes < 10_000_000_000, 'CAPACITY');
+}
+
 export async function verifyFreeStaging(target, token, { fetcher = fetch, now = Date.now() } = {}) {
   requireThat(validToken(token), 'CAPACITY');
   const api = async (path, query) => {
@@ -31,26 +81,27 @@ export async function verifyFreeStaging(target, token, { fetcher = fetch, now = 
   const start = day + 'T00:00:00.000Z';
   const end = new Date(now).toISOString();
   const query = dataset => `query { viewer { accounts(filter:{accountTag:"${target.account}"}) { ${dataset} } } }`;
-  const [plan, usage] = await Promise.all([
+  const getMetrics=async dataset=>accountMetrics(await api('graphql',query(dataset)));
+  const [plan, account] = await Promise.all([
     api('accounts/' + target.account + '/subscriptions'),
-    api('graphql', query(`
+    getMetrics(`
       workersInvocationsAdaptive(limit:1,filter:{datetime_geq:"${start}",datetime_leq:"${end}"}) { sum { requests } }
       d1AnalyticsAdaptiveGroups(limit:1,filter:{date_geq:"${day}",date_leq:"${day}"}) { sum { rowsRead rowsWritten } }
-    `)),
+    `),
   ]);
   requireThat(plan.success === true && Array.isArray(plan.result) &&
     plan.result_info?.total_count === plan.result.length, 'CAPACITY');
   const active = plan.result.filter(item=>!['Cancelled','Failed','Expired'].includes(item.state));
-  requireThat(active.every(item=>['Paid','Provisioned'].includes(item.state) && item.price === 0 &&
-    [item.rate_plan?.id,item.rate_plan?.public_name].some(name=>/^(?:workers[ _-]+free|teams_free)$/i.test(name ?? ''))), 'CAPACITY');
-  const accounts = usage.data?.viewer?.accounts;
-  requireThat(!usage.errors?.length && Array.isArray(accounts) && accounts.length === 1, 'CAPACITY');
-  const [account] = accounts;
+  const r2 = active.filter(item=>item.rate_plan?.id==='r2_paid');
+  requireThat(r2.length <= 1 && active.every(item=>['Paid','Provisioned'].includes(item.state) && item.price === 0 &&
+    (item.rate_plan?.id==='r2_paid' || [item.rate_plan?.id,item.rate_plan?.public_name].some(
+      name=>/^(?:workers[ _-]+free|teams_free)$/i.test(name ?? '')))), 'CAPACITY');
   const below = (groups, field, limit) => Array.isArray(groups) && groups.length < 2 &&
     (!groups.length || (Number.isFinite(groups[0]?.sum?.[field]) && groups[0].sum[field] >= 0 && groups[0].sum[field] < limit));
   requireThat(below(account.workersInvocationsAdaptive,'requests',100000) &&
     below(account.d1AnalyticsAdaptiveGroups,'rowsRead',5000000) &&
     below(account.d1AnalyticsAdaptiveGroups,'rowsWritten',100000), 'CAPACITY');
+  if (r2.length) await verifyR2Capacity(r2[0],now,getMetrics);
 }
 
 export async function selectAutomaticRelease(env, {

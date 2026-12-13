@@ -20,6 +20,12 @@ To activate the schedule, set both environments' runner pin and the private buil
 
 Set `RUNNER_AUTO_DEPLOY` to `false` before a manual rollback and wait for any active write to finish. Restore required reviewers in both environments to return to manual approval. The next scheduled run may resume deployment after a recorded migration for the exact same artifact. Inspect an interrupted migration with a pending claim before issuing a new release.
 
+## Optional private meal photos
+
+A Staging profile can include `target.mealPhotoBucket` with the name `<worker>-meal-photos`. The name becomes part of the reviewed fingerprint. The runner checks the bucket in the approved account, verifies that the managed public domain is disabled, and requires an empty custom domain list before writes. The existing read token needs permission for those R2 metadata endpoints. The Worker upload binds the bucket as `MEAL_PHOTOS`.
+
+The scheduled capacity check accepts the zero-base-price R2 subscription and checks account-wide Standard storage and both request classes for the current billing period. It stops if the plans or usage cannot be verified, or if another storage class has stored data.
+
 ## Verification
 
 Run npm test for synthetic application-level tests. The protection rehearsal workflow tests GitHub's actual Environment boundaries using dummy environment secrets REHEARSAL_MIGRATE and REHEARSAL_DEPLOY. Run the rehearsal before configuring real credentials. Local tests cannot prove GitHub's deployed protection settings.

@@ -174,6 +174,14 @@ export function cloudflareClient(target, fetcher = fetch) {
     verifyToken: async token => (await api('/tokens/verify', token)).result,
     subdomain: async token => (await api(worker + '/subdomain', token)).result,
     database: async (token, ledger) => (await api(database(ledger ? target.ledger : target.database), token)).result,
+    async privateMealPhotoBucket(token) {
+      const path = '/r2/buckets/' + encodeURIComponent(target.mealPhotoBucket);
+      const [bucket, managed, custom] = await Promise.all([
+        api(path, token), api(path + '/domains/managed', token), api(path + '/domains/custom', token),
+      ]);
+      return bucket.result?.name === target.mealPhotoBucket && bucket.result?.storage_class === 'Standard' &&
+        managed.result?.enabled === false && Array.isArray(custom.result?.domains) && custom.result.domains.length === 0;
+    },
     accessApp: async token => (await api(application, token)).result,
     accessPolicies: token => api(application + '/policies?per_page=50', token),
     async activeRelease(token) {
@@ -209,6 +217,7 @@ export function cloudflareClient(target, fetcher = fetch) {
         compatibility_date: target.compatibilityDate,
         annotations: { 'workers/tag': release.sha, 'workers/message': 'SHA-256 ' + digest },
         bindings: [{ type: 'd1', name: 'DB', database_id: target.database },
+          ...(target.mealPhotoBucket ? [{ type: 'r2_bucket', name: 'MEAL_PHOTOS', bucket_name: target.mealPhotoBucket }] : []),
           ...Object.entries(target.runtimeBindings).map(([key, name]) => ({
             type: 'plain_text', name, text: target[key],
           }))],
