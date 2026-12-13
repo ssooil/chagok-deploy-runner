@@ -193,12 +193,18 @@ export function cloudflareClient(target, fetcher = fetch) {
         /^[a-f0-9-]{36}$/.test(versions[0].version_id ?? ''), 'TARGET');
       return (await api(worker + '/versions/' + versions[0].version_id, token)).result?.annotations;
     },
-    async ingress() {
+    async ingress(invitePolicy = false) {
       try {
         const response = await fetcher(target.origin + '/', { ...fetchOptions(), redirect: 'manual' });
         const status = response.status;
         const location = new URL(response.headers.get('location') ?? '/', target.origin);
         if (response.body) await response.body.cancel();
+        if (invitePolicy) {
+          if (!target.inviteHash || status !== 403 || response.headers.has('location')) return false;
+          const join = await fetcher(target.origin + '/staging/join', { ...fetchOptions(), redirect: 'manual' });
+          if (join.body) await join.body.cancel();
+          return join.status === 200 && join.headers.get('X-Chagok-Staging-Invite') === '1';
+        }
         return status === 302 && location.origin === target.issuer &&
           location.pathname === '/cdn-cgi/access/login/' + new URL(target.origin).hostname;
       } catch {
@@ -218,6 +224,7 @@ export function cloudflareClient(target, fetcher = fetch) {
         annotations: { 'workers/tag': release.sha, 'workers/message': 'SHA-256 ' + digest },
         bindings: [{ type: 'd1', name: 'DB', database_id: target.database },
           ...(target.mealPhotoBucket ? [{ type: 'r2_bucket', name: 'MEAL_PHOTOS', bucket_name: target.mealPhotoBucket }] : []),
+          ...(target.inviteHash ? [{ type: 'plain_text', name: 'CHAGOK_STAGING_INVITE_HASH', text: target.inviteHash }] : []),
           ...Object.entries(target.runtimeBindings).map(([key, name]) => ({
             type: 'plain_text', name, text: target[key],
           }))],

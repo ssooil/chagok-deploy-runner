@@ -103,9 +103,11 @@ export function profileFrom(env) {
     matches(id, source.workflowId) && matches(branch, source.branch), 'PROFILE');
 
   const photoBucketKeys = target && Object.hasOwn(target, 'mealPhotoBucket') ? ['mealPhotoBucket'] : [];
+  const inviteKeys = target && Object.hasOwn(target, 'inviteHash') ? ['inviteHash'] : [];
   requireThat(exactKeys(target, ['fingerprint', 'account', 'approvedAccount', 'database', 'approvedDatabase',
     'ledger', 'approvedLedger', 'worker', 'databaseName', 'ledgerName', 'origin', 'issuer', 'audience',
-    'app', 'tester', 'googleClient', 'compatibilityDate', 'runtimeBindings', ...photoBucketKeys]) &&
+    'app', 'tester', 'googleClient', 'compatibilityDate', 'runtimeBindings', ...photoBucketKeys, ...inviteKeys]) &&
+    (!inviteKeys.length || matches(digest, target.inviteHash)) &&
     (!photoBucketKeys.length || (matches(/^[a-z0-9][a-z0-9-]{2,62}$/, target.mealPhotoBucket)
       && target.mealPhotoBucket === target.worker + '-meal-photos')) &&
     exactKeys(blocked, ['account', 'databases', 'googleClient']) &&
@@ -131,7 +133,7 @@ export function profileFrom(env) {
   const roles = ['origin', 'issuer', 'audience', 'database', 'googleClient'];
   requireThat(exactKeys(target.runtimeBindings, roles) &&
     Object.values(target.runtimeBindings).every(value => matches(/^[A-Z][A-Z0-9_]{0,63}$/, value)) &&
-    distinct(['DB', 'MEAL_PHOTOS', ...Object.values(target.runtimeBindings)]), 'PROFILE');
+    distinct(['DB', 'MEAL_PHOTOS', 'CHAGOK_STAGING_INVITE_HASH', ...Object.values(target.runtimeBindings)]), 'PROFILE');
 
   const statements = ['findIdentity', 'createIdentity', 'seedIdentity', 'readIdentity', 'createLedger', 'claim', 'complete', 'readClaim'];
   requireThat(exactKeys(control, statements) && statements.every(key =>

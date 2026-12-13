@@ -128,6 +128,32 @@ function helpers(bytes, cloud, migrate = async () => {}) {
   return { readCandidate: async () => bytes, createClient: () => cloud, migrate, clock: () => now };
 }
 
+test('only an approved invite profile with a verified invite gateway can use the invite policy', async () => {
+  const invited = structuredClone(profile);
+  invited.target.inviteHash = '9'.repeat(64);
+  invited.target.fingerprint = fingerprintForProfile(invited);
+  const artifact = candidate({ targetFingerprint: invited.target.fingerprint });
+  const env = environment('migrate', artifact, { RUNNER_PROFILE_B64: Buffer.from(JSON.stringify(invited)).toString('base64url') });
+  const invitePolicy = { decision: 'bypass', include: [{ everyone: {} }] };
+  const { cloud, operations } = mockCloud();
+  cloud.accessPolicies = async () => ({ result: [invitePolicy] });
+  cloud.ingress = async mode => { assert.equal(mode, true); return false; };
+  await assert.rejects(runRelease('migrate', env, helpers(artifact, cloud)), { message: 'TARGET' });
+  assert.deepEqual(operations, []);
+  await assert.rejects(runRelease('migrate', environment('migrate', candidate()), helpers(candidate(), cloud)), { message: 'TARGET' });
+  cloud.ingress = async mode => mode;
+  await runRelease('migrate', env, helpers(artifact, cloud));
+  assert.ok(operations.includes('complete'));
+
+  const fetcher = async url => {
+    if (url === invited.target.origin + '/') return new Response(null, { status: 403 });
+    assert.equal(url, invited.target.origin + '/staging/join');
+    return new Response(null, { status: 200, headers: { 'X-Chagok-Staging-Invite': '1' } });
+  };
+  assert.equal(await cloudflareClient(invited.target, fetcher).ingress(true), true);
+  assert.equal(await cloudflareClient(invited.target, fetcher).ingress(), false);
+});
+
 test('unprotected ref, retry, absent native environment credential, and mixed roles stop before network', async () => {
   const artifact = candidate();
   const cases = [

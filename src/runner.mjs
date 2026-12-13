@@ -4,9 +4,9 @@ import { applyMigrations } from './wrangler.mjs';
 
 async function verifyLiveTarget(cloud, target, credentials) {
   const { read, write } = credentials;
-  const [reader, writer, subdomain, appDb, ledgerDb, app, policies, ingress, photoBucket] = await Promise.all([
+  const [reader, writer, subdomain, appDb, ledgerDb, app, policies, photoBucket] = await Promise.all([
     cloud.verifyToken(read), cloud.verifyToken(write), cloud.subdomain(read), cloud.database(read, false),
-    cloud.database(read, true), cloud.accessApp(read), cloud.accessPolicies(read), cloud.ingress(),
+    cloud.database(read, true), cloud.accessApp(read), cloud.accessPolicies(read),
     target.mealPhotoBucket ? cloud.privateMealPhotoBucket(read) : true,
   ]);
   requireThat(reader?.status === 'active' && writer?.status === 'active' &&
@@ -18,21 +18,24 @@ async function verifyLiveTarget(cloud, target, credentials) {
   const destinations = app?.destinations ?? [];
   const policy = policies?.result?.[0];
   const inclusion = policy?.include?.[0];
+  const allowTester = policy?.decision === 'allow' && inclusion?.email && Object.keys(inclusion.email).length === 1 &&
+    typeof inclusion.email.email === 'string' && inclusion.email.email.toLowerCase() === target.tester.toLowerCase();
+  const invitePolicy = Boolean(target.inviteHash && policy?.decision === 'bypass' &&
+    inclusion?.everyone && Object.keys(inclusion.everyone).length === 0);
   requireThat(subdomain?.enabled === true && subdomain.previews_enabled === false &&
     appDb?.uuid === target.database && appDb.name === target.databaseName &&
-    ledgerDb?.uuid === target.ledger && ledgerDb.name === target.ledgerName && ingress === true && photoBucket === true &&
+    ledgerDb?.uuid === target.ledger && ledgerDb.name === target.ledgerName && photoBucket === true &&
     app?.id === target.app && app.type === 'self_hosted' && app.aud === target.audience &&
     Array.isArray(destinations) && domains.length + destinations.length > 0 &&
     domains.every(domain => domain === hostname) &&
     destinations.every(destination => destination?.type === 'public' && destination.uri === hostname) &&
     Array.isArray(policies?.result) && policies.result.length === 1 &&
     (policies.result_info?.total_count ?? 1) === 1 && (policies.result_info?.total_pages ?? 1) <= 1 &&
-    policy?.decision === 'allow' &&
     [policy.exclude, policy.require].every(rules => rules == null || (Array.isArray(rules) && rules.length === 0)) &&
     Array.isArray(policy.include) && policy.include.length === 1 &&
-    inclusion && Object.keys(inclusion).length === 1 && inclusion.email && Object.keys(inclusion.email).length === 1 &&
-    typeof inclusion.email?.email === 'string' && inclusion.email.email.toLowerCase() === target.tester.toLowerCase(),
+    inclusion && Object.keys(inclusion).length === 1 && (allowTester || invitePolicy),
   'TARGET');
+  requireThat(await cloud.ingress(invitePolicy) === true, 'TARGET');
 }
 
 function matchedClaim(rows, claim, state) {
